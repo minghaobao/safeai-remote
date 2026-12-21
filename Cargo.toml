@@ -20,6 +20,10 @@ path = "src/naming.rs"
 name = "service"
 path = "src/service.rs"
 
+[[bin]]
+name = "safeai-remote"
+path = "src/viewer_main.rs"
+
 [features]
 inline = []
 use_samplerate = ["samplerate", "libsamplerate-sys"]
