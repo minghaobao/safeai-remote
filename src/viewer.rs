@@ -3,7 +3,8 @@
 //! RustDesk; same licence (AGPL-3.0). The protocol is described in docs/VIEWER.md.
 //!
 //! stdin: one JSON command per line. stdout: one JSON event per line. Pictures go through
-//! POSIX shared memory. The password only ever arrives on stdin.
+//! shared memory (POSIX on macOS, a named file mapping on Windows). The password only ever
+//! arrives on stdin.
 
 use crate::{
     client::*,
@@ -11,7 +12,9 @@ use crate::{
     ui_session_interface::{io_loop, InvokeUiSession, Session},
 };
 use base::message_proto::*;
-use hbb_common::{base64::Engine, config, libc, log, rendezvous_proto::ConnType};
+#[cfg(not(windows))]
+use hbb_common::libc;
+use hbb_common::{base64::Engine, config, log, rendezvous_proto::ConnType};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -57,9 +60,12 @@ enum Command {
         #[serde(default)]
         mods: u8,
     },
-    /// a key by its macOS virtual key code
+    /// a key by this platform's virtual key code (macOS key code; Windows VK with the
+    /// scan code in `scan`, 0xE0xx for extended keys)
     Key {
         code: i32,
+        #[serde(default)]
+        scan: i32,
         down: bool,
         #[serde(default)]
         caps: bool,
@@ -97,6 +103,8 @@ struct Surface {
     len: usize,
     w: usize,
     h: usize,
+    /// the mapping's handle on Windows
+    handle: usize,
 }
 unsafe impl Send for Surface {}
 
@@ -108,6 +116,28 @@ impl Surface {
             .filter(|n| *n > 0)
             .ok_or(std::io::ErrorKind::InvalidInput)?;
         let len = one * BUFFERS;
+        let (name, ptr, handle) = shm::create(no, len)?;
+        Ok(Self { no, name, ptr, len, w, h, handle })
+    }
+
+    fn write(&mut self, buf: usize, raw: &[u8]) {
+        let one = self.len / BUFFERS;
+        assert!(buf < BUFFERS && raw.len() == one);
+        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), self.ptr.add(buf * one), one) };
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        shm::remove(&self.name, self.ptr, self.len, self.handle);
+    }
+}
+
+#[cfg(not(windows))]
+mod shm {
+    use super::*;
+
+    pub fn create(no: u32, len: usize) -> std::io::Result<(CString, *mut u8, usize)> {
         // unguessable, and O_EXCL: nobody else can have prepared this name
         let name = CString::new(format!("/srv.{:x}.{:08x}", no, hbb_common::rand::random::<u32>()))?;
         unsafe {
@@ -136,23 +166,71 @@ impl Surface {
                 libc::shm_unlink(name.as_ptr());
                 return Err(err);
             }
-            Ok(Self { no, name, ptr: ptr as _, len, w, h })
+            Ok((name, ptr as _, 0))
         }
     }
 
-    fn write(&mut self, buf: usize, raw: &[u8]) {
-        let one = self.len / BUFFERS;
-        assert!(buf < BUFFERS && raw.len() == one);
-        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), self.ptr.add(buf * one), one) };
+    pub fn remove(name: &CString, ptr: *mut u8, len: usize, _handle: usize) {
+        unsafe {
+            libc::munmap(ptr as _, len);
+            // the window normally removed the name already, once it had it open
+            libc::shm_unlink(name.as_ptr());
+        }
     }
 }
 
-impl Drop for Surface {
-    fn drop(&mut self) {
+/// A named file mapping in this session's namespace; it goes when the last handle closes.
+#[cfg(windows)]
+mod shm {
+    use super::*;
+    use winapi::shared::winerror::ERROR_ALREADY_EXISTS;
+    use winapi::um::{
+        errhandlingapi::GetLastError,
+        handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
+        memoryapi::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS},
+        winnt::PAGE_READWRITE,
+    };
+
+    pub fn create(no: u32, len: usize) -> std::io::Result<(CString, *mut u8, usize)> {
+        // unguessable, and refused if it exists: nobody else can have prepared this name
+        let text = format!(
+            "Local\\safeai-remote.{:x}.{:x}.{:016x}",
+            std::process::id(),
+            no,
+            hbb_common::rand::random::<u64>()
+        );
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let size = len as u64;
         unsafe {
-            libc::munmap(self.ptr as _, self.len);
-            // the window normally removed the name already, once it had it open
-            libc::shm_unlink(self.name.as_ptr());
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                (size >> 32) as u32,
+                size as u32,
+                wide.as_ptr(),
+            );
+            if h.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            let ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, len);
+            if ptr.is_null() {
+                let err = std::io::Error::last_os_error();
+                CloseHandle(h);
+                return Err(err);
+            }
+            Ok((CString::new(text)?, ptr as _, h as usize))
+        }
+    }
+
+    pub fn remove(_name: &CString, ptr: *mut u8, _len: usize, handle: usize) {
+        unsafe {
+            UnmapViewOfFile(ptr as _);
+            CloseHandle(handle as _);
         }
     }
 }
@@ -470,7 +548,10 @@ fn configure(server: &str, relay: Option<&str>, key: &str) {
 pub fn main() {
     // before anything reads the configuration: never the settings of an installed RustDesk
     *config::APP_NAME.write().unwrap() = "SafeAI Remote".to_owned();
-    *config::ORG.write().unwrap() = "my.safeai".to_owned();
+    #[cfg(target_os = "macos")]
+    {
+        *config::ORG.write().unwrap() = "my.safeai".to_owned();
+    }
     let _log = hbb_common::init_log(false, "viewer");
     if !crate::common::global_init() {
         emit(json!({"ev": "error", "code": "failed", "text": "init"}));
@@ -479,7 +560,7 @@ pub fn main() {
     emit(json!({"ev": "ready", "protocol": PROTOCOL, "version": crate::VERSION}));
 
     let mut session: Option<Session<Viewer>> = None;
-    let mut down: HashSet<i32> = HashSet::new();
+    let mut down: HashSet<(i32, i32)> = HashSet::new();
     let mut buttons = 0;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -539,17 +620,17 @@ pub fn main() {
                 let (alt, ctrl, shift, command) = mods(m);
                 s.send_mouse(t, dx, dy, alt, ctrl, shift, command);
             }
-            Command::Key { code, down: d, caps } => {
+            Command::Key { code, scan, down: d, caps } => {
                 if d {
-                    down.insert(code);
+                    down.insert((code, scan));
                 } else {
-                    down.remove(&code);
+                    down.remove(&(code, scan));
                 }
-                key(s, code, d, caps);
+                key(s, code, scan, d, caps);
             }
             Command::ReleaseKeys => {
-                for code in down.drain() {
-                    key(s, code, false, false);
+                for (code, scan) in down.drain() {
+                    key(s, code, scan, false, false);
                 }
             }
             Command::Display { index } => s.switch_display(index),
@@ -564,8 +645,8 @@ pub fn main() {
     }
     if let Some(s) = session {
         s.ui_handler.end();
-        for code in down {
-            key(&s, code, false, false);
+        for (code, scan) in down {
+            key(&s, code, scan, false, false);
         }
         s.close();
         // time for the goodbye to leave
@@ -575,14 +656,16 @@ pub fn main() {
     std::process::exit(0);
 }
 
-fn key(s: &Session<Viewer>, code: i32, down: bool, caps: bool) {
+fn key(s: &Session<Viewer>, code: i32, scan: i32, down: bool, caps: bool) {
     const CAPS_LOCK: i32 = 1 << 1;
+    // macOS: the key code is also the position; Windows: the scan code is the position
+    let position = if cfg!(windows) { scan } else { code };
     s.handle_flutter_raw_key_event(
         Default::default(),
         &s.get_keyboard_mode(),
         "",
         code,
-        code,
+        position,
         if caps { CAPS_LOCK } else { 0 },
         down,
     );

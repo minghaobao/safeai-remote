@@ -17,3 +17,21 @@ cargo build --release --locked --bin safeai-remote
 the other triplet's packages from a folder it installs into. Some crates read
 `VCPKG_ROOT/installed`, others `VCPKG_INSTALLED_ROOT`, hence both. For Intel use the triplet `x64-osx` (the
 host triplet stays that of the build machine) and `--target x86_64-apple-darwin`.
+
+# Building safeai-remote (Windows)
+
+Needs the Visual Studio 2022 C++ build tools, Rust (`x86_64-pc-windows-msvc`), Git and
+LLVM (for bindgen; set `LIBCLANG_PATH` to its `bin`). The codec libraries come from vcpkg
+as a static triplet (the crate links the C runtime statically, see `.cargo/config.toml`):
+
+```powershell
+git clone https://github.com/microsoft/vcpkg $DEPS; & $DEPS\bootstrap-vcpkg.bat -disableMetrics
+cd safeai
+& $DEPS\vcpkg.exe install --triplet x64-windows-static --host-triplet x64-windows-static "--x-install-root=$DEPS\installed"
+cd ..
+$env:VCPKG_ROOT = $DEPS; $env:VCPKG_INSTALLED_ROOT = "$DEPS\installed"
+cargo build --release --locked --bin safeai-remote
+```
+
+On Windows the pictures go through a named file mapping (`Local\safeai-remote.…`) and
+keys arrive as Windows virtual keys with their scan codes; see `docs/VIEWER.md`.
