@@ -543,6 +543,14 @@ fn configure(server: &str, relay: Option<&str>, key: &str) {
     o.insert("custom-rendezvous-server".into(), server.into());
     o.insert("relay-server".into(), relay.unwrap_or(server).into());
     o.insert("key".into(), key.into());
+    drop(o);
+    // Direct paths besides the TCP punch. With a private ID server RustDesk leaves UDP and
+    // IPv6 punching off unless they are set (common.rs get_local_option); the peer answers
+    // both without a setting of its own. All are raced with the relay as the fallback.
+    // WebRTC stays off: its default STUN servers are third parties.
+    let mut l = config::OVERWRITE_LOCAL_SETTINGS.write().unwrap();
+    l.insert(base::config::keys::OPTION_ENABLE_UDP_PUNCH.into(), "Y".into());
+    l.insert(base::config::keys::OPTION_ENABLE_IPV6_PUNCH.into(), "Y".into());
 }
 
 pub fn main() {

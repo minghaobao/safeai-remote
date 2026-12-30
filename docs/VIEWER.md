@@ -36,3 +36,9 @@ Build: `cargo build --release --bin safeai-remote` (without the `flutter` featur
 - `frame`: buffer `buf` holds a new picture and is not written again until `shown`.
 
 A connection without end-to-end encryption is refused (`insecure`), never offered.
+
+Direct paths: TCP, UDP and IPv6 hole punching are tried together, with the relay as the
+fallback (`link.type` says which one won: `TCP`, `UDP`, `IPv6` or `Relay`). UDP and IPv6
+need an ID server that passes their fields between the peers; the open-source hbbs 1.1.16
+does not (see the SafeAI rustdesk-server fork). WebRTC stays off: its default STUN servers
+are third parties.
